@@ -1,0 +1,285 @@
+import zipfile
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+import pandas as pd
+
+
+ZIP_PATH = "ROUND_2.zip"
+
+PRODUCTS = ["ASH_COATED_OSMIUM", "INTARIAN_PEPPER_ROOT"]
+
+POSITION_LIMITS = {
+    "ASH_COATED_OSMIUM": 40,
+    "INTARIAN_PEPPER_ROOT": 40,
+}
+
+BASE_THRESHOLDS = {
+    "ASH_COATED_OSMIUM": 2.0,
+    "INTARIAN_PEPPER_ROOT": 4.0,
+}
+
+INVENTORY_SKEW = 0.03
+FLATTEN_START_TIMESTAMP = 998000
+MAF_VOLUME_MULTIPLIER = 1.25
+
+
+def safe_float(value, default=0.0) -> float:
+    if pd.isna(value):
+        return float(default)
+    return float(value)
+
+
+def safe_int(value, default=0) -> int:
+    if pd.isna(value):
+        return int(default)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+@dataclass
+class StrategyState:
+    cash: float = 0.0
+    positions: Dict[str, int] = field(default_factory=lambda: {p: 0 for p in PRODUCTS})
+    trades: List[Dict] = field(default_factory=list)
+    maf_bid: float = 0.0
+    maf_paid: float = 0.0
+    won_maf: bool = False
+
+
+class OptimizedTrader:
+    def load_prices_from_zip(self, zip_path: str) -> pd.DataFrame:
+        rows = []
+        with zipfile.ZipFile(zip_path) as zf:
+            for name in zf.namelist():
+                if "prices_round_2_day_" not in name:
+                    continue
+                df = pd.read_csv(zf.open(name), sep=";")
+                rows.append(df)
+
+        if not rows:
+            raise ValueError("No price files found in the zip file.")
+
+        prices = pd.concat(rows, ignore_index=True)
+        prices = prices[prices["product"].isin(PRODUCTS)].copy()
+        prices = prices[prices["mid_price"] > 0].copy()
+        prices.sort_values(["day", "timestamp", "product"], inplace=True)
+        prices.reset_index(drop=True, inplace=True)
+        return prices
+
+    def estimate_pepper_anchor(self, day_df: pd.DataFrame) -> float:
+        pepper = day_df[day_df["product"] == "INTARIAN_PEPPER_ROOT"].sort_values("timestamp")
+        early = pepper.head(20)
+        if early.empty:
+            return 12000.0
+
+        anchor_estimates = early["mid_price"] - 0.001 * early["timestamp"]
+        raw_anchor = float(anchor_estimates.median())
+        snapped_anchor = round(raw_anchor / 1000.0) * 1000.0
+        return snapped_anchor
+
+    def fair_value(self, product: str, timestamp: int, pepper_anchor: float) -> float:
+        if product == "ASH_COATED_OSMIUM":
+            return 10000.0
+        if product == "INTARIAN_PEPPER_ROOT":
+            return pepper_anchor + 0.001 * timestamp
+        raise ValueError(f"Unknown product: {product}")
+
+    def threshold_for(self, product: str, position: int) -> float:
+        return BASE_THRESHOLDS[product] + INVENTORY_SKEW * abs(position)
+
+    def choose_maf_bid(self, day_df: pd.DataFrame, pepper_anchor: float) -> float:
+        expected_extra_profit = 0.0
+
+        for _, row in day_df.iterrows():
+            product = str(row["product"])
+            fair = self.fair_value(product, int(row["timestamp"]), pepper_anchor)
+            threshold = BASE_THRESHOLDS[product]
+
+            best_edge = 0.0
+            for side in ("ask", "bid"):
+                for level in (1, 2, 3):
+                    px = safe_float(row.get(f"{side}_price_{level}", 0), 0.0)
+                    if px <= 0:
+                        continue
+                    if side == "ask":
+                        edge = fair - px
+                    else:
+                        edge = px - fair
+                    if edge > best_edge:
+                        best_edge = edge
+
+            if best_edge >= threshold:
+                expected_extra_profit += best_edge * 2.0
+
+        maf_bid = round(min(120.0, 0.02 * expected_extra_profit), 2)
+        return maf_bid
+
+    def trade_row(self, row: pd.Series, state: StrategyState, pepper_anchor: float) -> None:
+        product = str(row["product"])
+        timestamp = int(row["timestamp"])
+        fair = self.fair_value(product, timestamp, pepper_anchor)
+        position = state.positions[product]
+        limit = POSITION_LIMITS[product]
+
+        if timestamp >= FLATTEN_START_TIMESTAMP:
+            if position > 0:
+                bid = safe_float(row.get("bid_price_1", 0), 0.0)
+                bid_volume = safe_int(row.get("bid_volume_1", 0), 0)
+                if bid > 0 and bid_volume > 0:
+                    qty = min(position, bid_volume)
+                    state.cash += qty * bid
+                    state.positions[product] -= qty
+                    state.trades.append({
+                        "timestamp": timestamp,
+                        "product": product,
+                        "action": "SELL_TO_FLATTEN",
+                        "qty": qty,
+                        "price": bid,
+                    })
+            elif position < 0:
+                ask = safe_float(row.get("ask_price_1", 0), 0.0)
+                ask_volume = safe_int(row.get("ask_volume_1", 0), 0)
+                if ask > 0 and ask_volume > 0:
+                    qty = min(-position, ask_volume)
+                    state.cash -= qty * ask
+                    state.positions[product] += qty
+                    state.trades.append({
+                        "timestamp": timestamp,
+                        "product": product,
+                        "action": "BUY_TO_FLATTEN",
+                        "qty": qty,
+                        "price": ask,
+                    })
+            return
+
+        threshold = self.threshold_for(product, position)
+
+        for level in (1, 2, 3):
+            ask = safe_float(row.get(f"ask_price_{level}", 0), 0.0)
+            ask_volume = safe_int(row.get(f"ask_volume_{level}", 0), 0)
+
+            if ask <= 0 or ask_volume <= 0:
+                continue
+
+            edge = fair - ask
+            if edge >= threshold and state.positions[product] < limit:
+                qty = min(ask_volume, limit - state.positions[product])
+                if state.won_maf:
+                    qty = max(1, int(qty * MAF_VOLUME_MULTIPLIER))
+
+                qty = min(qty, limit - state.positions[product])
+                if qty > 0:
+                    state.cash -= qty * ask
+                    state.positions[product] += qty
+                    state.trades.append({
+                        "timestamp": timestamp,
+                        "product": product,
+                        "action": "BUY",
+                        "qty": qty,
+                        "price": ask,
+                        "fair_value": fair,
+                        "edge": edge,
+                    })
+
+        for level in (1, 2, 3):
+            bid = safe_float(row.get(f"bid_price_{level}", 0), 0.0)
+            bid_volume = safe_int(row.get(f"bid_volume_{level}", 0), 0)
+
+            if bid <= 0 or bid_volume <= 0:
+                continue
+
+            edge = bid - fair
+            if edge >= threshold and state.positions[product] > -limit:
+                qty = min(bid_volume, limit + state.positions[product])
+                if state.won_maf:
+                    qty = max(1, int(qty * MAF_VOLUME_MULTIPLIER))
+
+                qty = min(qty, limit + state.positions[product])
+                if qty > 0:
+                    state.cash += qty * bid
+                    state.positions[product] -= qty
+                    state.trades.append({
+                        "timestamp": timestamp,
+                        "product": product,
+                        "action": "SELL",
+                        "qty": qty,
+                        "price": bid,
+                        "fair_value": fair,
+                        "edge": edge,
+                    })
+
+    def simulate_day(self, day_df: pd.DataFrame, maf_cutoff: Optional[float] = None) -> Tuple[StrategyState, float]:
+        state = StrategyState()
+        day_df = day_df.sort_values(["timestamp", "product"]).copy()
+        pepper_anchor = self.estimate_pepper_anchor(day_df)
+
+        state.maf_bid = self.choose_maf_bid(day_df, pepper_anchor)
+
+        if maf_cutoff is not None and state.maf_bid >= maf_cutoff:
+            state.won_maf = True
+            state.maf_paid = state.maf_bid
+            state.cash -= state.maf_paid
+
+        for _, row in day_df.iterrows():
+            self.trade_row(row, state, pepper_anchor)
+
+        final_pnl = state.cash
+        for product in PRODUCTS:
+            product_rows = day_df[day_df["product"] == product].sort_values("timestamp")
+            if product_rows.empty:
+                continue
+            last_ts = int(product_rows.iloc[-1]["timestamp"])
+            final_fair = self.fair_value(product, last_ts, pepper_anchor)
+            final_pnl += state.positions[product] * final_fair
+
+        return state, final_pnl
+
+    def backtest(self, zip_path: str, maf_cutoff: Optional[float] = None) -> None:
+        prices = self.load_prices_from_zip(zip_path)
+
+        print("=== OPTIMIZED STRATEGY SETTINGS ===")
+        print(f"ASH threshold: {BASE_THRESHOLDS['ASH_COATED_OSMIUM']}")
+        print(f"PEPPER threshold: {BASE_THRESHOLDS['INTARIAN_PEPPER_ROOT']}")
+        print(f"Position limits: {POSITION_LIMITS}")
+        print(f"Flatten start: {FLATTEN_START_TIMESTAMP}")
+        print(f"Inventory skew: {INVENTORY_SKEW}")
+
+        print("\n=== BACKTEST ===")
+        day_results = []
+
+        for day in sorted(prices["day"].unique()):
+            day_df = prices[prices["day"] == day].copy()
+            state, pnl = self.simulate_day(day_df, maf_cutoff=maf_cutoff)
+
+            day_results.append({
+                "day": int(day),
+                "pnl": round(pnl, 2),
+                "maf_bid": state.maf_bid,
+                "maf_paid": state.maf_paid,
+                "won_maf": state.won_maf,
+                "num_trades": len(state.trades),
+                "ending_positions": state.positions.copy(),
+            })
+
+            print(
+                f"Day {day}: "
+                f"PnL={pnl:.2f}, "
+                f"MAF bid={state.maf_bid:.2f}, "
+                f"won_maf={state.won_maf}, "
+                f"paid={state.maf_paid:.2f}, "
+                f"trades={len(state.trades)}, "
+                f"positions={state.positions}"
+            )
+
+        results_df = pd.DataFrame(day_results)
+        print("\nSummary:")
+        print(results_df)
+        print("\nTotal PnL:", round(results_df["pnl"].sum(), 2))
+
+
+if __name__ == "__main__":
+    trader = OptimizedTrader()
+    trader.backtest(ZIP_PATH, maf_cutoff=None)
